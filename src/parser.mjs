@@ -66,6 +66,14 @@ function trailingIsClean(trailing) {
   return /^ *(#.*)?$/.test(trailing);
 }
 
+function plainExpansionTokens(value) {
+  const tokens = [];
+  for (let index = 0; index < value.length; index += 1) {
+    tokens.push({ char: value[index], output: value[index] });
+  }
+  return tokens;
+}
+
 function parseQuoted(lines, startIndex, startColumn, quote, findings, limits) {
   let value = '';
   let rawValue = '';
@@ -74,6 +82,7 @@ function parseQuoted(lines, startIndex, startColumn, quote, findings, limits) {
   let closed = false;
   let trailing = '';
   let invalidEscapeReported = false;
+  const expansionTokens = [];
 
   while (lineIndex < lines.length && !closed) {
     const line = lines[lineIndex];
@@ -93,6 +102,7 @@ function parseQuoted(lines, startIndex, startColumn, quote, findings, limits) {
           }
           value += '\\';
           rawValue += '\\';
+          expansionTokens.push({ char: '\\', output: '\\' });
           column += 1;
           continue;
         }
@@ -105,6 +115,15 @@ function parseQuoted(lines, startIndex, startColumn, quote, findings, limits) {
           }
         } else {
           value += escapes[next];
+          if (next === '\\') {
+            expansionTokens.push({ char: '\\', output: '\\' });
+            expansionTokens.push({ char: '\\', output: '' });
+          } else if (next === '$') {
+            expansionTokens.push({ char: '\\', output: '\\' });
+            expansionTokens.push({ char: '$', output: '$' });
+          } else {
+            expansionTokens.push({ char: escapes[next], output: escapes[next] });
+          }
         }
         rawValue += ch + next;
         column += 2;
@@ -112,45 +131,113 @@ function parseQuoted(lines, startIndex, startColumn, quote, findings, limits) {
       }
       value += ch;
       rawValue += ch;
+      expansionTokens.push({ char: ch, output: ch });
       column += 1;
     }
     if (!closed) {
       if (lineIndex + 1 >= lines.length) break;
       value += '\n';
       rawValue += '\n';
+      expansionTokens.push({ char: '\n', output: '\n' });
       lineIndex += 1;
       column = 0;
     }
   }
 
-  return { value, rawValue, closed, trailing, endIndex: lineIndex, endLine: lineIndex + 1 };
+  return { value, rawValue, expansionTokens, closed, trailing, endIndex: lineIndex, endLine: lineIndex + 1 };
 }
 
-function extractReferences(value, key, line, findings, limits) {
+function tokenText(tokens, start, end) {
+  let output = '';
+  for (let index = start; index < end; index += 1) output += tokens[index].char;
+  return output;
+}
+
+function keyStartChar(char) {
+  const code = char.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function keyBodyChar(char) {
+  const code = char.charCodeAt(0);
+  return keyStartChar(char) || (code >= 48 && code <= 57);
+}
+
+const EXPANSION_SCANNERS = new WeakMap();
+
+function expansionScanner(tokens) {
+  const cached = EXPANSION_SCANNERS.get(tokens);
+  if (cached) return cached;
+  const length = tokens.length;
+  const nextClose = new Int32Array(length);
+  let close = -1;
+  for (let index = length - 1; index >= 0; index -= 1) {
+    if (tokens[index].char === '}') close = index;
+    nextClose[index] = close;
+  }
+
+  const nextNonKey = new Int32Array(length + 1);
+  nextNonKey[length] = length;
+  for (let index = length - 1; index >= 0; index -= 1) {
+    nextNonKey[index] = keyBodyChar(tokens[index].char) ? nextNonKey[index + 1] : index;
+  }
+
+  const slashCounts = new Int32Array(length + 1);
+  let slashes = 0;
+  for (let index = 0; index < length; index += 1) {
+    slashCounts[index] = slashes;
+    slashes = tokens[index].char === '\\' ? slashes + 1 : 0;
+  }
+  slashCounts[length] = slashes;
+
+  const scanner = {
+    slashesBefore(index) {
+      return slashCounts[index];
+    },
+    bracedReferenceAt(dollarIndex) {
+      if (!tokens[dollarIndex] || tokens[dollarIndex].char !== '$') return null;
+      if (!tokens[dollarIndex + 1] || tokens[dollarIndex + 1].char !== '{') return null;
+      const start = dollarIndex + 2;
+      const close = start < length ? nextClose[start] : -1;
+      if (close === -1) return { close: -1, name: '', valid: false };
+      let name = '';
+      let valid = false;
+      if (start < close && keyStartChar(tokens[start].char) && nextNonKey[start] >= close) {
+        name = tokenText(tokens, start, close);
+        valid = KEY_PATTERN.test(name);
+      }
+      return { close, name, valid };
+    }
+  };
+  EXPANSION_SCANNERS.set(tokens, scanner);
+  return scanner;
+}
+
+function extractReferences(tokens, key, line, findings, limits) {
   const references = [];
   const seen = new Set();
-  for (let index = 0; index < value.length; index += 1) {
-    if (value[index] !== '$' || value[index + 1] !== '{') continue;
-    let slashes = 0;
-    for (let cursor = index - 1; cursor >= 0 && value[cursor] === '\\'; cursor -= 1) slashes += 1;
-    if (slashes % 2 === 1) continue;
-    const close = value.indexOf('}', index + 2);
-    if (close === -1) {
+  const scanner = expansionScanner(tokens);
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (tokens[index].char !== '$') continue;
+    if (scanner.slashesBefore(index) % 2 === 1) continue;
+    const reference = scanner.bracedReferenceAt(index);
+    if (reference === null) continue;
+    if (reference.close === -1) {
       addFinding(findings, makeFinding(ERROR_CODES.INVALID_EXPANSION, 'error', 'unclosed variable expansion reference', { key, line }), limits);
       continue;
     }
-    const name = value.slice(index + 2, close);
-    if (!KEY_PATTERN.test(name)) {
+    if (!reference.valid) {
       addFinding(findings, makeFinding(ERROR_CODES.INVALID_EXPANSION, 'error', 'variable expansion reference is not a valid key', { key, line }), limits);
-    } else if (!seen.has(name)) {
-      seen.add(name);
-      references.push(name);
+    } else if (!seen.has(reference.name)) {
+      seen.add(reference.name);
+      references.push(reference.name);
     }
   }
   return references;
 }
 
-function substituteReferences(value, resolver, maxBytes) {
+function substituteReferences(tokens, resolver, maxBytes) {
+  const scanner = expansionScanner(tokens);
   let output = '';
   let outputBytes = 0;
   let exceeded = false;
@@ -164,53 +251,52 @@ function substituteReferences(value, resolver, maxBytes) {
     }
     output += part;
   };
+  const appendTokenRange = (start, end) => {
+    for (let index = start; index < end; index += 1) append(tokens[index].output);
+  };
   let index = 0;
-  while (index < value.length && !exceeded) {
-    if (value[index] === '\\') {
+  while (index < tokens.length && !exceeded) {
+    if (tokens[index].char === '\\') {
       let slashEnd = index;
-      while (value[slashEnd] === '\\') slashEnd += 1;
+      while (slashEnd < tokens.length && tokens[slashEnd].char === '\\') slashEnd += 1;
       const slashCount = slashEnd - index;
-      if (value[slashEnd] === '$' && value[slashEnd + 1] === '{') {
-        const close = value.indexOf('}', slashEnd + 2);
-        const name = close === -1 ? '' : value.slice(slashEnd + 2, close);
-        if (close !== -1 && KEY_PATTERN.test(name)) {
-          if (slashCount % 2 === 1) {
-            append('\\'.repeat(slashCount - 1) + value.slice(slashEnd, close + 1));
-            index = close + 1;
-          } else {
-            append('\\'.repeat(slashCount));
-            index = slashEnd;
-          }
-          continue;
+      const reference = scanner.bracedReferenceAt(slashEnd);
+      if (reference !== null && reference.close !== -1 && reference.valid) {
+        if (slashCount % 2 === 1) {
+          appendTokenRange(index, slashEnd - 1);
+          append('${' + reference.name + '}');
+          index = reference.close + 1;
+        } else {
+          appendTokenRange(index, slashEnd);
+          index = slashEnd;
         }
+        continue;
       }
-      append(value.slice(index, slashEnd));
+      appendTokenRange(index, slashEnd);
       index = slashEnd;
       continue;
     }
-    if (value[index] === '$' && value[index + 1] === '{') {
-      const close = value.indexOf('}', index + 2);
-      if (close !== -1) {
-        const name = value.slice(index + 2, close);
-        if (KEY_PATTERN.test(name)) {
-          append(resolver(name));
-          index = close + 1;
-          continue;
-        }
+    if (tokens[index].char === '$') {
+      const reference = scanner.bracedReferenceAt(index);
+      if (reference !== null && reference.close !== -1 && reference.valid) {
+        append(resolver(reference.name));
+        index = reference.close + 1;
+        continue;
       }
     }
-    append(value[index]);
+    append(tokens[index].output);
     index += 1;
   }
   return { output, exceeded };
 }
 
-function expansionAnalysis(entries, options, limits, findings) {
+function expansionAnalysis(entries, options, limits, findings, expansionSources) {
   const rawValues = new Map();
   const references = new Map();
   for (const entry of entries) {
-    if (!rawValues.has(entry.key)) rawValues.set(entry.key, entry.value);
-    references.set(entry.key, extractReferences(entry.value, entry.key, entry.line, findings, limits));
+    const tokens = expansionSources.get(entry) || plainExpansionTokens(entry.value);
+    if (!rawValues.has(entry.key)) rawValues.set(entry.key, tokens);
+    references.set(entry.key, extractReferences(tokens, entry.key, entry.line, findings, limits));
   }
 
   const state = new Map();
@@ -272,7 +358,7 @@ function expansionAnalysis(entries, options, limits, findings) {
       addFinding(findings, makeFinding(ERROR_CODES.EXPANSION_TOO_LARGE, 'error', 'variable expansion exceeds the bounded step count', { key, line: entries.find((entry) => entry.key === key)?.line || null }), limits);
       return '';
     }
-    const source = rawValues.get(key) || '';
+    const source = rawValues.get(key) || [];
     const substituted = substituteReferences(source, (reference) => {
       if (rawValues.has(reference)) return expandKey(reference, depth + 1);
       return Object.prototype.hasOwnProperty.call(external, reference) ? String(external[reference]) : '${' + reference + '}';
@@ -294,6 +380,7 @@ export function scanDotenv(input, options = {}) {
   const limits = mergeLimits(options);
   const findings = [];
   const entries = [];
+  const expansionSources = new Map();
   let text = decodeInput(input, limits, findings);
   if (text === null) return { entries, values: Object.create(null), references: new Map(), findings };
 
@@ -349,6 +436,7 @@ export function scanDotenv(input, options = {}) {
 
     let value = '';
     let rawValue = '';
+    let expansionTokens = [];
     let quote = 'none';
     let endIndex = lineIndex;
     let endLine = lineNumber;
@@ -357,6 +445,7 @@ export function scanDotenv(input, options = {}) {
       const parsed = parseQuoted(lines, lineIndex, line.length - rest.length + 1, rest[0], findings, limits);
       value = parsed.value;
       rawValue = parsed.rawValue;
+      expansionTokens = parsed.expansionTokens;
       endIndex = parsed.endIndex;
       endLine = parsed.endLine;
       if (!parsed.closed) {
@@ -371,16 +460,19 @@ export function scanDotenv(input, options = {}) {
     } else {
       value = parseUnquoted(rest);
       rawValue = value;
+      expansionTokens = plainExpansionTokens(value);
     }
     if (byteLength(value) > limits.maxValueLength) {
       addFinding(findings, makeFinding(ERROR_CODES.INPUT_TOO_LARGE, 'error', 'value exceeds the bounded length', { key, line: lineNumber }), limits);
     }
     for (const finding of scanValueSecurity(value, key, lineNumber, options)) addFinding(findings, finding, limits);
-    entries.push(Object.freeze({ key, value, rawValue, line: lineNumber, endLine, quote, exported }));
+    const entry = Object.freeze({ key, value, rawValue, line: lineNumber, endLine, quote, exported });
+    expansionSources.set(entry, expansionTokens);
+    entries.push(entry);
     lineIndex = endIndex;
   }
 
-  const expansion = expansionAnalysis(entries, options, limits, findings);
+  const expansion = expansionAnalysis(entries, options, limits, findings, expansionSources);
   const values = Object.create(null);
   const firstValues = new Map();
   for (const entry of entries) {

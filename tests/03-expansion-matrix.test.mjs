@@ -114,8 +114,69 @@ test('odd backslashes before a reference preserve parity and stay literal', () =
   assert.equal(parsed.values.A, '\\'.repeat(2) + '${B}');
 });
 
+
+function unquotedParityExpectation(count) {
+  const slashCount = count % 2 === 0 ? count : count - 1;
+  return '\\'.repeat(slashCount) + (count % 2 === 0 ? 'value' : '${B}');
+}
+
+function doubleQuotedParityExpectation(count) {
+  const slashCount = Math.floor(count / 2);
+  return '\\'.repeat(slashCount) + (count % 2 === 0 ? 'value' : '${B}');
+}
+
+for (let count = 1; count <= 4; count += 1) {
+  test('unquoted backslash parity matrix count ' + count, () => {
+    const parsed = parseDotenv('A=' + '\\'.repeat(count) + '${B}\nB=value');
+    assert.equal(parsed.values.A, unquotedParityExpectation(count));
+  });
+
+  test('double-quoted backslash parity matrix count ' + count, () => {
+    const parsed = parseDotenv('A="' + '\\'.repeat(count) + '${B}"\nB=value');
+    assert.equal(parsed.values.A, doubleQuotedParityExpectation(count));
+  });
+
+  test('double-quoted multiline backslash parity matrix count ' + count, () => {
+    const input = 'A="pre\n' + '\\'.repeat(count) + '${B}\npost"\nB=value';
+    const parsed = parseDotenv(input, { allowMultiline: true });
+    assert.equal(parsed.values.A, 'pre\n' + doubleQuotedParityExpectation(count) + '\npost');
+  });
+}
+
+test('double-quoted two-backslash reference expands and preserves one decoded backslash', () => {
+  const parsed = parseDotenv('A="' + '\\'.repeat(2) + '${B}"\nB=value');
+  assert.equal(parsed.values.A, '\\' + 'value');
+});
+
 test('even-backslash references participate in undefined validation', () => {
   expectParseCode('A=' + '\\'.repeat(2) + '${MISSING}', 'EXPANSION_UNDEFINED');
+});
+
+test('double-quoted escaped dollar outside a braced reference keeps compatibility backslash', () => {
+  const parsed = parseDotenv('A="' + '\\' + '$price"');
+  assert.equal(parsed.values.A, '\\' + '$price');
+});
+
+test('double-quoted escaped dollar before malformed braced text keeps compatibility backslash', () => {
+  const scanned = scanDotenv('A="' + '\\' + '${B"');
+  assert.equal(scanned.values.A, '\\' + '${B');
+});
+
+test('malformed nested references scan in bounded linear time', () => {
+  const indexUrl = new URL('../src/index.mjs', import.meta.url).href;
+  const script = `
+import { scanDotenv } from ${JSON.stringify(indexUrl)};
+const openings = ('$' + String.fromCharCode(123)).repeat(12288);
+const input = 'A=' + openings + '}';
+const scanned = scanDotenv(input, { limits: { maxValueLength: 30000, maxExpandedLength: 30000 } });
+if (!scanned.findings.some((finding) => finding.code === 'INVALID_EXPANSION')) process.exit(2);
+if (scanned.values.A !== openings + '}') process.exit(3);
+console.log('ok');
+`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], { encoding: 'utf8', timeout: 2000 });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.stdout.trim(), 'ok');
 });
 
 const literalContexts = [

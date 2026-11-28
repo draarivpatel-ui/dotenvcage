@@ -15,7 +15,24 @@ const markers = [
   String.fromCharCode(0x2013),
 ];
 
+function walkRepositoryFiles(relativeDirectory = '') {
+  const directory = path.join(root, relativeDirectory);
+  const entries = fs.readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name));
+  const files = [];
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    const relative = relativeDirectory === '' ? entry.name : relativeDirectory + '/' + entry.name;
+    if (entry.isDirectory()) {
+      files.push(...walkRepositoryFiles(relative));
+    } else {
+      files.push(relative);
+    }
+  }
+  return files;
+}
+
 function trackedFiles() {
+  if (!fs.existsSync(path.join(root, '.git'))) return walkRepositoryFiles();
   const raw = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'buffer' });
   return raw.toString('utf8').split('\0').filter(Boolean).filter((file) => !file.includes('__pycache__') && !file.endsWith('.pyc') && !file.startsWith('.git/'));
 }

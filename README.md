@@ -99,7 +99,7 @@ The strict parser rejects or reports:
 - Undefined, malformed, circular, too-deep, too-large, or too-frequent variable expansion.
 - Secret-shaped cloud keys, repository tokens, payment keys, private keys, JWTs, and database URLs with embedded passwords when auditing.
 
-Expansion is bounded and enabled by default. Only braced `${NAME}` references expand. Use `\${NAME}` for a literal reference. Backslash escaping follows parity: an odd number of backslashes keeps the reference literal, while an even number preserves the backslashes and expands the reference. External expansion values are not read from the real process environment unless supplied through `expansionEnv`.
+Expansion is bounded and enabled by default. Only braced `${NAME}` references expand. Use `\${NAME}` for a literal reference. Backslash escaping follows parity: an odd number of backslashes keeps the reference literal, while an even number preserves the backslashes and expands the reference. In double-quoted values the parity count is the count written in the dotenv source, while ordinary quote decoding still applies: `"\\${NAME}"` writes two backslashes, decodes them to one literal backslash, and expands the reference. A backslash before a dollar sign outside a valid braced reference is preserved as literal text. Reference scanning is linear in the value length, including malformed nested references. External expansion values are not read from the real process environment unless supplied through `expansionEnv`.
 
 ## Parser dialect
 
